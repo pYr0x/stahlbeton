@@ -75,6 +75,7 @@ const SECTIONS = {
   },
   'rechteck-400x450-c30': { rings: rectangle(400, 450), concrete: 'C30/37' },
   'rechteck-300x500-c55': { rings: rectangle(300, 500), concrete: 'C55/67' },
+  'rechteck-300x500-c90': { rings: rectangle(300, 500), concrete: 'C90/105' },
   'winkel-400x600x150-c30': { rings: angle(400, 600, 150), concrete: 'C30/37' },
   'hohlkasten-600x800x120-c30': { rings: box(600, 800, 120), concrete: 'C30/37' },
 };

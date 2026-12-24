@@ -84,7 +84,7 @@ impl Ray {
         // Wo ein Stab die Dehnung null durchläuft, wechselt seine Kraft das Vorzeichen.
         // Der Bedarf wächst dort oft über alle Grenzen und trennt zwei Täler.
         for i in 0..ray.bars.len() {
-            if let Some(t) = active[i].then(|| ray.limits[0].zero_strain(ray.bars[i].depth)).flatten() {
+            if let Some(t) = ray.limits[0].zero_strain(ray.bars[i].depth) {
                 ray.nodes.extend([-1e-6, 1e-6].map(|side| (t + side, Concrete::default())));
             }
         }

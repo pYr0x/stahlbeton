@@ -26,6 +26,7 @@ fn testeingaben_stimmen_mit_der_handrechnung_ueberein() {
         ("rechteck-250x400-c20", one(250.0, 400.0), 0.85 * 20.0 / 1.5),
         ("rechteck-300x500-c30", one(300.0, 500.0), 0.85 * 30.0 / 1.5),
         ("rechteck-300x500-c55", one(300.0, 500.0), 0.85 * 55.0 / 1.5),
+        ("rechteck-300x500-c90", one(300.0, 500.0), 0.85 * 90.0 / 1.5),
         ("rechteck-400x450-c30", one(400.0, 450.0), 0.85 * 30.0 / 1.5),
         ("rechteck-400x500-c35", one(400.0, 500.0), 0.85 * 35.0 / 1.5),
         ("plattenbalken-2580x650-c20", tee(2580.0, 300.0, 650.0, 180.0), 0.85 * 20.0 / 1.5),
@@ -107,6 +108,12 @@ fn falsche_eingaben_werden_mit_grund_abgelehnt() {
         ("Abschnitte", |c| c.laws_n_seg[0] = 0),
         ("laws_n_seg", |c| c.laws_n_seg.truncate(1)),
         ("konvexe Hülle", |c| c.outline.splice(2..2, [0.0, 100.0]).for_each(drop)),
+        // Fünfzackiger Stern, dessen Inneres alle Fasern enthält.
+        ("konvexe Hülle", |c| {
+            let corner = |i: u32| (f64::from(2 * i) * std::f64::consts::TAU / 5.0).sin_cos();
+            c.outline = (0..5).map(corner).flat_map(|(sin, cos)| [2000.0 * cos, 250.0 + 2000.0 * sin]).collect();
+        }),
+        ("Vorspannung", |c| (4..7).for_each(|segment| c.laws[1][4 * segment] += 5.0)),
         ("Faser", |c| c.outline.iter_mut().for_each(|v| *v *= 0.5)),
         ("Stab 0 liegt außerhalb", |c| c.bars_z[0] = 510.0),
     ];

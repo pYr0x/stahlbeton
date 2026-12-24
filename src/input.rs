@@ -34,7 +34,8 @@ pub struct Input<'a> {
     pub fibers_y: &'a [f64],
     pub fibers_z: &'a [f64],
     pub fibers_area: &'a [f64],
-    /// Konvexe Hülle, flach `[y0, z0, y1, z1, …]`.
+    /// Konvexe Hülle, flach `[y0, z0, y1, z1, …]`. Ob ein Stab in einem Hohlraum oder
+    /// neben dem Steg liegt, ist daran nicht zu erkennen und bleibt ungeprüft.
     pub outline_pts: &'a [f64],
 
     pub bars_y: &'a [f64],
@@ -54,7 +55,8 @@ pub struct Input<'a> {
     /// Arbeitslinie der Lage; fehlt der Puffer, gilt 1.
     pub layers_law: Option<&'a [u8]>,
 
-    /// Arbeitslinien: 0 = Beton, ab 1 Stahl.
+    /// Arbeitslinien: 0 = Beton, ab 1 Stahl. Alle gehen durch den Nullpunkt, eine
+    /// Vordehnung (Spannstahl) wird abgelehnt.
     pub laws_n_seg: &'a [u8],
     pub laws_eps_break: &'a [f64],
     pub laws_coeff: &'a [f64],
@@ -128,6 +130,8 @@ impl Input<'_> {
         let size = 0.5 * z.hypot(y);
         ensure!(size > 0.0, "outline_pts: Der Umriss hat keine Ausdehnung");
         let inside = |y: f64, z: f64| contains(&hull, y, z, 1e-6 * size);
+        // Ein Sternpolygon dreht sich auch immer zur selben Seite.
+        ensure!(hull.iter().all(|p| inside(p[0], p[1])), "outline_pts ist keine konvexe Hülle");
         if let Some(i) = (0..fibers.y.len()).find(|&i| !inside(fibers.y[i], fibers.z[i])) {
             return Err(format!("Faser {i} liegt außerhalb von outline_pts"));
         }
@@ -207,7 +211,7 @@ impl Input<'_> {
             let mut law = Law::new(segments, self.laws_eps_min[i], self.laws_eps_max[i])
                 .map_err(|e| format!("Gesetz {i}: {e}"))?;
             let zero = law.eval(0.0).0;
-            ensure!(zero.abs() <= 1e-6, "Gesetz {i}: {zero} MPa bei ε = 0");
+            ensure!(zero.abs() <= 1e-6, "Gesetz {i}: {zero} MPa bei ε = 0, Vorspannung wird nicht unterstützt");
             if i > 0 {
                 ensure!(law.eps_max > 0.0, "Gesetz {i}: eps_max = {} ist nicht positiv", law.eps_max);
                 // Die Suche begrenzt den Druck nur über den Beton.

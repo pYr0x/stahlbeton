@@ -177,11 +177,11 @@ impl Model<'_> {
         actions.clear();
         slots.clear();
         let mut extra = Extra::default();
-        let Goal::Reinforce { stage, bounded, .. } = task.goal else {
+        let Goal::Reinforce { stage, bounded, reserve, .. } = task.goal else {
             columns.push(Column { col: task.target, cost: -1.0, rho: EVENNESS, upper: f64::INFINITY });
             return (fixed, extra);
         };
-        let total: f64 = self.groups.iter().map(|g| g.as0).sum();
+        let bars: usize = self.groups.iter().map(|g| g.bars.len()).sum();
         for (group, required) in self.groups.iter().zip(&task.sides) {
             let mut action = Action::default();
             for &(i, as0) in &group.bars {
@@ -191,12 +191,14 @@ impl Model<'_> {
             let side = required.unwrap_or(found);
             if side != found {
                 // Stetige Wand: Die Suche läuft bis genau an die Spannung null.
-                let slope = WALL * action.f[0].signum();
+                let slope = if side == Side::Tension { -WALL } else { WALL };
                 extra.value += slope * action.f[0];
                 extra.grad[THETA] += slope * action.dtheta[0];
                 extra.grad[T] += slope * action.dt[0];
             }
             let upper = group.limit * group.as0 * amount;
+            // Je Stab, nicht je `as0`: Dessen Größe darf das Ergebnis nicht ändern.
+            let rho = EVENNESS * bars as f64 / group.bars.len() as f64;
             // Ohne vorgeschriebene Seite darf auch eine frühere Lage beliebig weit wachsen.
             // Ob sie voll sein müsste, prüft [`Search::reinforce`](super::Search).
             let full = group.rank < stage.open(side) && (required.is_some() || stage.fills(group.rank));
@@ -204,13 +206,14 @@ impl Model<'_> {
                 columns.push(Column {
                     col: action.f,
                     cost: 1.0,
-                    rho: EVENNESS * total / group.as0,
+                    rho,
                     upper: if bounded { upper } else { f64::INFINITY },
                 });
                 Ok(columns.len() - 1)
             } else if full {
                 fixed.add(&action, upper);
-                extra.value += upper;
+                // Dieselben Kosten wie als Spalte, sonst wäre eine volle Lage billiger.
+                extra.value += upper * (1.0 + 0.5 * rho * upper);
                 Err(upper)
             } else {
                 Err(0.0)
@@ -220,6 +223,10 @@ impl Model<'_> {
         if xi_lim.is_finite() {
             // Reserve gegenüber der x/d-Grenze.
             columns.push(Column { col: [0.0, 0.0, 0.0, -1.0], cost: 0.0, rho: EVENNESS, upper: f64::INFINITY });
+        }
+        if reserve {
+            // Mehr Last kostet nichts. Die Spalte steht immer am Ende.
+            columns.push(Column { col: task.target.map(|v| -v), cost: 0.0, rho: EVENNESS, upper: f64::INFINITY });
         }
         (fixed, extra)
     }

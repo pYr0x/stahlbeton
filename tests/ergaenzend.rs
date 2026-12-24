@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{Case, close, total};
-use stahlbeton::{Beam, Governing, Status};
+use common::{CM2, Case, INF, close, total};
+use stahlbeton::{Beam, Governing, Station, Status};
 
 const BOTTOM: [(f64, f64); 2] = [(-100.0, 450.0), (100.0, 450.0)];
 const TOP: [(f64, f64); 2] = [(-100.0, 50.0), (100.0, 50.0)];
@@ -44,6 +44,30 @@ fn zug_mit_kleiner_ausmitte() {
     close(layers[1], 3.83, 0.002);
 }
 
+/// Auch unter der Kraft einer einzelnen Betonfaser (hier 0,9 kN) zählt die wirkliche Last.
+#[test]
+fn kleine_zugkraft_wird_nicht_aufgerundet() {
+    let case = |n: f64| c30().load(n, 0.0, 0.0);
+    close(total(&case(0.05).one()), total(&case(500.0).one()) * 1e-4, 1e-4);
+    let mut limited = case(0.05);
+    limited.bars_as_max.fill(0.05);
+    assert_eq!(limited.one().status, Status::Ok);
+}
+
+/// Ohne Druckzone gibt es keinen Hebelarm, auch keinen aus Rundungsresten.
+#[test]
+fn zug_ohne_druckzone_hat_keinen_hebelarm() {
+    let fixed = Case::new("rechteck-300x500-c30").fixed(&BOTTOM, 700.0).fixed(&TOP, 700.0);
+    for case in [c30(), fixed] {
+        let case = (0..90).fold(case, |case, m| case.load(500.0, f64::from(m), 0.0));
+        for (m, Station { status, x, z_arm, .. }) in case.run().iter().enumerate() {
+            assert_eq!(*status, Status::Ok);
+            let plausible = if *x > 0.0 { !(*z_arm < 400.0 || *z_arm > 450.0) } else { z_arm.is_nan() };
+            assert!(plausible, "M = {m}: z = {z_arm} mm, x = {x} mm");
+        }
+    }
+}
+
 #[test]
 fn ohne_last_keine_bewehrung() {
     let station = c30().load(0.0, 0.0, 0.0).one();
@@ -66,6 +90,41 @@ fn abzug_des_verdraengten_betons_ist_voreinstellung() {
     close(total(&case.one()), 36.30, 0.001);
     let full = Case { displaced_concrete: Some(1.0), ..case };
     close(total(&full.one()), 36.30, 0.001);
+}
+
+/// Ohne Grenzdehnung und Verfestigung steht der Stahl immer bei fyd: M = T·(d − 0,416·x).
+#[test]
+fn waagerechter_stahlast_ohne_grenzdehnung() {
+    let mut case = Case::new("rechteck-300x500-c30-ohne-verfestigung").layer(&BOTTOM);
+    (case.eps[2], case.laws[3][1]) = (INF, INF);
+    for moment in [2.0, 20.0, 200.0] {
+        let case = case.clone().load(0.0, moment, 0.0);
+        let block = 0.8095 * 300.0 * 17.0;
+        let mut x = 0.0;
+        for _ in 0..50 {
+            x = moment * 1e6 / (block * (450.0 - 0.416 * x));
+        }
+        // Bei kleinen Momenten begrenzen erst die rechnerischen 100 ‰ die Dehnung.
+        close(total(&case.one()), block * x / (500.0 / 1.15) / 100.0, 3e-3);
+        let input = case.input();
+        let beam = Beam::new(&input).unwrap();
+        let text = beam.report(&beam.stations().collect::<Vec<_>>());
+        assert!(!text.contains("Grenzdehnung"), "{text}");
+    }
+}
+
+/// C90/105: Der Stahl fließt im Druck, bevor der Beton εc2 = 2,6 ‰ erreicht.
+#[test]
+fn hoechstfester_beton() {
+    let case = Case::new("rechteck-300x500-c90").layer(&BOTTOM).layer(&TOP);
+    // Eigene Rechnung mit der Potenzkurve. Die kubische Näherung der Testeingabe ergibt 48,45.
+    close(total(&case.clone().grouped(&[0, 0]).load(-3500.0, 700.0, 0.0).one()), 48.72, 0.01);
+    let mut case = case.with_displaced();
+    for i in 0..60 {
+        let i = f64::from(i);
+        case = case.load(-8000.0 + 140.0 * i, 12.0 * i, 5.0 * (i % 7.0));
+    }
+    assert!(case.run().iter().all(|s| s.status == Status::Ok));
 }
 
 /// Verfestigung im Zug wie in der Norm, im Druck nicht.
@@ -129,6 +188,46 @@ fn stark_gedrueckter_balken_scheitert_an_der_xd_grenze() {
     close(total(&case.one()), 1.01, 0.01);
     let station = case.beam(0.45).one();
     assert_eq!((station.status, station.governing), (Status::NoEquilibrium, Governing::DepthLimit));
+}
+
+/// Reicht das Vorhandene, ist ein zu großes x/d nur ein Hinweis. Jede Zulage hält die
+/// Grenze im Grenzzustand ein, nötigenfalls mit Reserve.
+///
+/// Von Hand bei x = 0,45 · 450 mm: Beton 836 kN, unten 3000 mm² · 436,8 MPa = 1310 kN.
+/// Oben fehlen 474 kN / (435,2 − 17) MPa = 11,34 cm².
+#[test]
+fn xd_grenze_mit_grundbewehrung() {
+    let case = Case::new("rechteck-300x500-c30").with_displaced().beam(0.45).fixed(&BOTTOM, 1500.0).layer(&TOP);
+    let case = (0..50).fold(case, |case, i| case.load(0.0, 300.0 + 5.0 * f64::from(i), 0.0));
+    let (mut hints, mut reserves, mut designed) = (0, 0, 0);
+    for (i, station) in case.run().iter().enumerate() {
+        let top = case.layers(station)[1];
+        if top == 0.0 {
+            assert_eq!((station.status, station.governing), (Status::Ok, Governing::DepthLimit));
+            hints += 1;
+        } else if station.capacity.is_finite() {
+            close(top, 11.34, 0.003);
+            // Dieselbe Bewehrung als vorhandene nachgewiesen.
+            let check = Case::new("rechteck-300x500-c30").with_displaced().beam(0.45).fixed(&BOTTOM, 1500.0);
+            let check = check.fixed(&TOP, top * CM2 / 2.0).load(0.0, 300.0 + 5.0 * i as f64, 0.0).one();
+            assert_eq!((check.status, check.governing), (Status::Ok, Governing::Sufficient));
+            assert!(check.capacity > 1.0);
+            close(station.capacity, check.capacity, 1e-3);
+            reserves += 1;
+        } else {
+            assert!(top >= 11.3 && station.x <= 0.45 * station.d * (1.0 + 1e-5), "x/d = {}", station.x / station.d);
+            designed += 1;
+        }
+    }
+    assert!(hints > 5 && reserves > 5 && designed > 5, "{hints} Hinweise, {reserves} mit Reserve, {designed} genau");
+}
+
+/// Gleichmäßiger Druck hat keine Nulllinie, die Zugseite fehlt aber erst recht.
+#[test]
+fn zentrisch_gedrueckter_balken_bekommt_den_xd_hinweis() {
+    let case = Case::new("rechteck-300x500-c30").fixed(&BOTTOM, 500.0).fixed(&TOP, 500.0).load(-1000.0, 0.0, 0.0);
+    assert_eq!(case.one().governing, Governing::Sufficient);
+    assert_eq!(case.beam(0.45).one().governing, Governing::DepthLimit);
 }
 
 /// Je weniger Stäbe außen in den Ecken liegen, desto mehr Bewehrung ist nötig.
@@ -205,6 +304,8 @@ fn bericht_trennt_die_faelle() {
     }
     let beam = text(c30().beam(0.45).load(-1000.0, 160.0, 0.0));
     assert!(beam.contains("Keine Lösung mit x/d ≤ 0,45") && beam.contains("Stütze"), "{beam}");
+    let reserve = text(Case::new("rechteck-300x500-c30").beam(0.45).fixed(&BOTTOM, 1500.0).layer(&TOP).load(0.0, 450.0, 0.0));
+    assert!(reserve.contains("Zulage erforderlich") && reserve.contains("-fachen der Last, dort ist x/d ≤ 0,45"), "{reserve}");
     let check = text(Case::new("rechteck-300x500-c30").fixed(&BOTTOM, 500.0).load(0.0, 500.0, 0.0));
     assert!(check.contains("Nicht tragfähig"), "{check}");
 }

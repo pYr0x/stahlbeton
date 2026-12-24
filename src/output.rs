@@ -25,7 +25,7 @@ pub struct Output<'a> {
     pub out_bars_sigma: Option<&'a mut [f64]>,
     /// Siehe [`Governing`](crate::Governing).
     pub out_governing: Option<&'a mut [u8]>,
-    /// Tragfähigkeitsfaktor im Nachweis, sonst `NaN`.
+    /// Tragfähigkeitsfaktor im Nachweis und bei einer Bemessung mit Reserve, sonst `NaN`.
     pub out_capacity: Option<&'a mut [f64]>,
     /// Einwirkend, aber nicht nachgewiesen: 1 = Querkraft, 2 = Torsion, 3 = beides.
     pub out_unverified: Option<&'a mut [u8]>,

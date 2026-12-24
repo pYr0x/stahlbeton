@@ -77,7 +77,7 @@ pub fn minimize<T: Copy>(
         let parabola = (chord - 0.5 * (p.slope + q.slope)).abs() < 0.05 * turn.abs();
         let mut x = if done {
             // Die Schranke gilt nur bei Konvexität. Ein kleiner Schritt nach innen
-            // zeigt, ob es dort doch weiter bergab geht.
+            // zeigt, ob es dort doch weiter bergab geht und ob sie auch danach noch gilt.
             if width <= probe {
                 break;
             }
@@ -91,9 +91,6 @@ pub fn minimize<T: Copy>(
             x = 0.5 * (a.x + b.x);
         }
         let c = f(x);
-        if done && c.value >= best - small {
-            break;
-        }
         // Liegt der Punkt höher als der Rand auf seiner Seite, ist das Tal dazwischen.
         let still_flat = flat && (c.value - a.value).abs() <= 1e-9 * a.value.abs();
         let left = still_flat || if c.slope < 0.0 { c.value <= a.value } else { c.value > b.value };
@@ -102,6 +99,10 @@ pub fn minimize<T: Copy>(
             flat = still_flat;
         } else {
             b = c;
+        }
+        let tight = |(_, bound): (f64, f64)| a.value.min(b.value) - bound <= small;
+        if done && c.value >= best - small && tangent_bound(&a, &b).is_some_and(tight) {
+            break;
         }
         bisect = done || (b.x - a.x > 0.5 * width && c.slope.abs() > 0.1 * q.slope.abs());
         (p, q) = (q, c);
@@ -128,10 +129,12 @@ mod tests {
     #[test]
     fn findet_kuppe_knick_und_steiles_tal() {
         type Curve = Box<dyn Fn(f64) -> (f64, f64)>;
-        let cases: [(&str, Curve, f64); 6] = [
+        let cases: [(&str, Curve, f64); 7] = [
             ("Kuppe", Box::new(|x: f64| (x.cosh() - x, x.sinh() - 1.0)), 1f64.asinh()),
             ("Knick", Box::new(|x: f64| if x < 0.3 { (0.3 - x, -1.0) } else { (9.0 * (x - 0.3), 9.0) }), 0.3),
             ("schiefer Knick", Box::new(|x: f64| if x < 0.3 { ((0.3 - x) * 1e-3, -1e-3) } else { (x.exp() - 0.3f64.exp(), x.exp()) }), 0.3),
+            // Die Tangente der hohlen Flanke schneidet den Abhang ganz knapp vor dem Knick.
+            ("hohle Flanke", Box::new(|x: f64| if x < 0.3 { (10.0 * (0.3 - x), -10.0) } else { (2.0 * (x - 0.3) - 4e-4 * (x - 0.3).powi(2), 2.0 - 8e-4 * (x - 0.3)) }), 0.3),
             // Die Tangente der Wand täuscht dicht neben dem linken Rand ein Minimum vor.
             ("Wand", Box::new(|x: f64| if x < 1.9 { ((x - 0.8).powi(2), 2.0 * (x - 0.8)) } else { (1e8 * x, 1e9) }), 0.8),
             ("Ebene", Box::new(|x: f64| if x < 0.6 { (4.0, 0.0) } else { (4.0 + (x - 0.8).powi(2) * 1e3 - 40.0, 2e3 * (x - 0.8)) }), 0.8),

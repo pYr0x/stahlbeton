@@ -58,9 +58,10 @@ impl Beam<'_> {
         let added = self.added_area(s);
         let existing = self.data.base.iter().any(|&area| area > 0.0);
         let limit = number(self.input.xi_lim, 2);
+        let unlimited = self.input.laws_eps_max[1..].iter().all(|eps| eps.is_infinite());
         match (s.status, s.governing) {
             (Status::Ok, Governing::Unloaded) => "Keine Beanspruchung.".into(),
-            (Status::Ok, _) if s.capacity.is_finite() => {
+            (Status::Ok, _) if self.is_check() => {
                 let depth = if s.governing == Governing::DepthLimit {
                     format!(" Hinweis: Im Grenzzustand ist x/d größer als {limit}.")
                 } else {
@@ -77,10 +78,17 @@ impl Beam<'_> {
                 let reason = match governing {
                     Governing::ConcreteStrain => "Bruchstauchung am Betonrand",
                     Governing::FullCompression => "Stauchung des ganz gedrückten Querschnitts",
+                    Governing::SteelStrain if unlimited => "Fließen des Stahls",
                     Governing::SteelStrain => "Grenzdehnung des Stahls",
                     _ => "x/d-Grenze",
                 };
-                format!("Zulage erforderlich: {} cm². Maßgebend: {reason}.", number(added / CM2, 2))
+                let reserve = if s.capacity.is_finite() {
+                    let factor = number(s.capacity, 2);
+                    format!(" Grenzzustand beim {factor}-fachen der Last, dort ist x/d ≤ {limit}. Werte unten unter der Last.")
+                } else {
+                    String::new()
+                };
+                format!("Zulage erforderlich: {} cm². Maßgebend: {reason}.{reserve}", number(added / CM2, 2))
             }
             (Status::MaxArea, _) => "Keine Lösung: Der Höchstwert der Bewehrung reicht nicht.".into(),
             (Status::NotConverged, _) => "Keine Aussage: Das Verfahren ist nicht konvergiert.".into(),
@@ -186,7 +194,7 @@ impl Beam<'_> {
         if area < COMPACT * hull_area(&section.hull) {
             notes.push(
                 "Gegliederter Querschnitt: Die Begrenzung der mittleren Stauchung gedrückter Gurte \
-                 (6.1 (5)) ist nicht geprüft."
+                 (6.1 (5)) ist nicht geprüft, ebenso, ob jeder Stab im Beton liegt."
                     .into(),
             );
         }

@@ -32,7 +32,7 @@ pub enum Governing {
     ConcreteStrain = 2,
     /// Querschnitt ganz überdrückt, Stauchung εc2 maßgebend.
     FullCompression = 3,
-    /// Grenzdehnung des Stahls.
+    /// Grenzdehnung des Stahls. Nennt das Gesetz keine, gelten rechnerisch 100 ‰.
     SteelStrain = 4,
     /// x/d-Grenze. Bei Status 0 ohne Zulage ein Hinweis: Sie ist überschritten.
     DepthLimit = 5,
@@ -54,7 +54,8 @@ pub struct BarResult {
 pub struct Station {
     pub status: Status,
     pub governing: Governing,
-    /// Tragfähigkeitsfaktor η auf N, My und Mz gemeinsam. Nur im Nachweis.
+    /// Tragfähigkeitsfaktor η auf N, My und Mz gemeinsam. Im Nachweis, sonst nur, wenn die
+    /// x/d-Grenze eine Bemessung mit Reserve (η > 1) verlangt.
     pub capacity: f64,
     /// Zulagefaktor je Lage.
     pub layer_factor: Vec<f64>,
@@ -133,8 +134,9 @@ impl<'a> Beam<'a> {
             return self.solved(&load, &none, &plane, Governing::Sufficient);
         }
 
-        // Weniger als die Kraft einer Betonfaser kann das Netz nicht auflösen. Kleinere
-        // Lasten werden für die Suche darauf angehoben, das liegt auf der sicheren Seite.
+        // Weniger als die Kraft einer Betonfaser löst das Netz nicht sicher auf. Kleinere
+        // Lasten werden darauf angehoben, das liegt auf der sicheren Seite. Beim Lastfaktor
+        // hebt es sich heraus.
         let finest = section.crushing_force() / section.fibers.area.len() as f64;
         let raise = (finest / section.load_scale(&load)).max(1.0);
         let raised = load.map(|v| v * raise);
@@ -146,10 +148,14 @@ impl<'a> Beam<'a> {
                 return self.failed(Status::NotConverged, Governing::NoEquilibrium);
             }
             if eta >= 1.0 - BALANCE_TOL || sufficient {
-                let bending = section.bending(&found.plane, base);
-                let exceeded = bending.is_some_and(|b| b.x > self.input.xi_lim * b.d * (1.0 + 1e-6));
+                let xi_lim = self.input.xi_lim;
+                let exceeded = match section.bending(&found.plane, base) {
+                    Some(b) => b.x > xi_lim * b.d * (1.0 + 1e-6),
+                    None => xi_lim.is_finite() && found.plane.eps0 < 0.0, // gleichmäßig gedrückt
+                };
                 let governing = if exceeded { Governing::DepthLimit } else { Governing::Sufficient };
-                let mut station = self.solved(&load, &none, &plane.unwrap_or(found.plane), governing);
+                let (plane, load) = state(plane, load, found.plane, eta);
+                let mut station = self.solved(&load, &none, &plane, governing);
                 if self.is_check() {
                     station.capacity = eta;
                 }
@@ -162,14 +168,32 @@ impl<'a> Beam<'a> {
             }
         }
 
-        let found = search.reinforce(&raised, self.input.xi_lim);
-        if !found.balanced() {
-            return self.explain(search, &raised);
+        let xi_lim = self.input.xi_lim;
+        let mut design = |load: Vec3| {
+            let found = search.reinforce(&load, xi_lim);
+            let limit = load.map(|v| v * found.load_factor);
+            let verified = found.balanced() && search.verified(&limit, &found, xi_lim);
+            (load, found, verified)
+        };
+        let (mut load, mut found, mut verified) = design(load);
+        if raise > 1.0 && !verified {
+            (load, found, verified) = design(raised);
         }
-        if !search.verified(&raised, &found) {
+        if !found.balanced() {
+            return self.explain(search, &load);
+        }
+        if !verified {
             return self.failed(Status::NotConverged, governing(&found));
         }
-        self.solved(&raised, &found.factors, &found.plane, governing(&found))
+        if found.load_factor <= 1.0 + BALANCE_TOL {
+            return self.solved(&load, &found.factors, &found.plane, governing(&found));
+        }
+        // Mit Reserve ist der Grenzzustand nicht erreicht: Ebene unter der wirklichen Last.
+        let plane = section.equilibrium(&areas(base, groups, &found.factors), &load, search.axis_view(&load));
+        let (plane, load) = state(plane, load, found.plane, found.load_factor);
+        let mut station = self.solved(&load, &found.factors, &plane, governing(&found));
+        station.capacity = found.load_factor;
+        station
     }
 
     /// Sucht den Grund, warum keine Bewehrung reicht: Grenzen einzeln lösen.
@@ -203,7 +227,8 @@ impl<'a> Beam<'a> {
                 d = bending.d;
                 let moment = bending.cos * load[1] - bending.sin * load[2];
                 let lever = bending.edge + d;
-                if compression < 0.0 {
+                // Ohne Druckzone bleibt nur Rundung übrig, dann gibt es keinen Hebelarm.
+                if -compression > 1e-4 * bending.tension {
                     z_arm = lever - (moment - bending.tension * lever) / compression;
                 }
             }
@@ -240,6 +265,11 @@ impl<'a> Beam<'a> {
             d: NAN,
         }
     }
+}
+
+/// Ebene und zugehörige Last. Ohne eigene Ebene gilt die des Grenzzustands bei `factor`·Last.
+fn state(plane: Result<Plane, NoPlane>, load: Vec3, limit: Plane, factor: f64) -> (Plane, Vec3) {
+    plane.map_or((limit, load.map(|v| v * factor)), |plane| (plane, load))
 }
 
 fn governing(found: &Found) -> Governing {

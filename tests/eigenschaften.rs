@@ -150,6 +150,54 @@ fn geteilte_gekoppelte_lage_aendert_nichts() {
     }
 }
 
+/// `bars_as0` verteilt nur innerhalb der Lage. Wie groß die Werte sind, ist gleichgültig.
+#[test]
+fn groesse_von_as0_aendert_nichts() {
+    for case in [corners(), corners().beam(0.45)] {
+        let case = random_loads(case, 8, 40, (-3000.0, 500.0), 300.0, 180.0);
+        for factor in [1e-8, 1e3, 1e8] {
+            let mut scaled = case.clone();
+            scaled.bars_as0[0] *= factor;
+            for (i, (a, b)) in case.run().iter().zip(&scaled.run()).enumerate() {
+                assert_eq!(a.status, b.status, "Faktor {factor}, Last {i}");
+                for (a, b) in a.bars.iter().zip(&b.bars).filter(|_| a.status == Status::Ok) {
+                    assert!((a.area - b.area).abs() < 0.1, "Faktor {factor}, Last {i}: {a:?} und {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Der Bedarf liegt genau beim Höchstwert einer der beiden Ecklagen. Eine volle und eine
+/// leere Ecke hätten dieselbe Fläche, aber Mz wäre 18 kNm statt null.
+#[test]
+fn reihenfolge_bleibt_unter_symmetrischer_last_symmetrisch() {
+    let rectangle = || Case::new("rechteck-300x500-c30").with_displaced();
+    let (mut lo, mut hi) = (20.0, 200.0);
+    for _ in 0..50 {
+        let m = 0.5 * (lo + hi);
+        let area = total(&rectangle().layer(&CORNERS[..2]).load(0.0, m, 0.0).one());
+        if area < 4.0 { lo = m } else { hi = m }
+    }
+    let [left, right] = [[CORNERS[0]], [CORNERS[1]]];
+    let limited = rectangle().layer_up_to(&left, 400.0).layer_up_to(&right, 400.0).layer(&[(0.0, 450.0)]);
+    let case = (-5..=5).fold(limited.ordered(&[0, 0, 1]), |case, ppm| case.load(0.0, lo * (1.0 + 1e-6 * f64::from(ppm)), 0.0));
+    for station in case.run() {
+        let a = case.layers(&station);
+        assert!((a[0] - a[1]).abs() < 1e-6, "{a:?}");
+    }
+}
+
+/// Links liegen zwei Stäbe auf einem Punkt, rechts nur einer. Das ist nicht symmetrisch.
+#[test]
+fn doppelter_stab_hebt_die_symmetrie_auf() {
+    let capacity = |mz: f64| {
+        let case = Case::new("rechteck-300x500-c30").with_displaced().fixed(&[CORNERS[0], CORNERS[0]], 500.0);
+        case.fixed(&[CORNERS[1]], 500.0).load(0.0, 150.0, mz).one().capacity
+    };
+    close(capacity(0.0), capacity(1e-4), 1e-5);
+}
+
 /// Die bemessene Bewehrung hält im Nachweis genau die Last, für die sie bemessen ist.
 #[test]
 fn nachweis_bestaetigt_die_bemessung() {
