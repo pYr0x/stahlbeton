@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{CM2, Case, INF, close};
+use common::{CM2, Case, INF, ShearInput, close};
 use stahlbeton::{Beam, Output, Status, design_beam};
 
 const BOTTOM: [(f64, f64); 2] = [(-100.0, 450.0), (100.0, 450.0)];
@@ -128,6 +128,67 @@ fn falsche_eingaben_werden_mit_grund_abgelehnt() {
     }
 }
 
+/// Der Schubblock wird nur mit Stegen geprüft, dann aber vollständig.
+#[test]
+fn falsche_eingaben_zur_querkraft_werden_abgelehnt() {
+    type Change = fn(&mut ShearInput);
+    let cases: Vec<(&str, Change)> = vec![
+        ("fck", |s| s.material[0] = 0.0),
+        ("fcd", |s| s.material[1] = f64::NAN),
+        ("fywd", |s| s.material[2] = -1.0),
+        ("ac", |s| s.material[3] = 0.0),
+        ("nu1", |s| s.material[4] = 0.0),
+        ("alpha_cw", |s| s.material[5] = INF),
+        ("cot_theta_max", |s| s.cot[0] = 0.9),
+        ("cot_theta_a", |s| s.cot[1] = 0.0),
+        ("cot_theta_b", |s| s.cot[2] = -1.0),
+        ("cot_theta_c", |s| s.cot[3] = f64::NAN),
+        ("crd_c", |s| s.resistance[0] = -0.1),
+        ("k1", |s| s.resistance[1] = INF),
+        ("vmin_coeff[1]", |s| s.vmin_coeff[1] = -1.0),
+        ("vmin_d", |s| s.vmin_d = [800.0, 600.0]),
+        ("z_max_ratio", |s| s.lever[0] = 1.1),
+        ("z_max_ratio", |s| s.lever[0] = 0.0),
+        ("z_offset", |s| s.lever[1] = -30.0),
+        ("rho_w_min[0]", |s| s.rho_w_min[0] = f64::NAN),
+        ("webs_axis[0]", |s| s.axis[0] = 0),
+        ("webs_axis[0]", |s| s.axis[0] = 3),
+        ("webs_bw[0]", |s| s.bw[0] = 0.0),
+        ("webs_bw", |s| s.bw.push(300.0)),
+        ("webs_bw_tension[0]", |s| s.bw_tension[0] = f64::NAN),
+        ("webs_bw_tension", |s| s.bw_tension.clear()),
+        ("webs_cover[1]", |s| s.cover[1] = -1.0),
+        ("webs_cover", |s| s.cover.truncate(1)),
+        ("webs_alpha[0]", |s| s.alpha = Some(vec![44.9])),
+        ("webs_alpha[0]", |s| s.alpha = Some(vec![135.0])),
+        ("webs_alpha[0]", |s| s.alpha = Some(vec![f64::NAN])),
+        ("webs_alpha", |s| s.alpha = Some(vec![])),
+        ("webs_lay[0]", |s| s.lay = Some(vec![3])),
+        ("webs_lay", |s| s.lay = Some(vec![0, 0])),
+        ("webs_asw[0]", |s| s.asw = Some(vec![-1.0])),
+        ("webs_asw", |s| s.asw = Some(vec![1.0, 1.0])),
+        ("station_asl[1]", |s| s.asl = Some(vec![0.0, f64::NAN])),
+        ("station_asl", |s| s.asl = Some(vec![0.0])),
+        ("station_cot_fixed[0]", |s| s.cot_fixed = Some(vec![INF])),
+        ("station_cot_fixed", |s| s.cot_fixed = Some(vec![])),
+        ("webs_bw", |s| s.axis.clear()),
+    ];
+    let valid = || valid().german(30.0, 2.9).web(2, 300.0, 36.0);
+    assert!(Beam::new(&valid().input()).is_ok());
+    for (i, (expected, change)) in cases.iter().enumerate() {
+        let mut case = valid();
+        change(&mut case.shear);
+        match Beam::new(&case.input()) {
+            Ok(_) => panic!("Fall {i} ({expected}) wurde angenommen"),
+            Err(message) => assert!(message.contains(expected), "Fall {i}: „{message}“ nennt nicht „{expected}“"),
+        }
+    }
+    // Ohne Stege sind die Beiwerte gleichgültig.
+    let mut without = valid();
+    without.shear = ShearInput { material: [f64::NAN; 6], ..ShearInput::default() };
+    assert!(Beam::new(&without.input()).is_ok());
+}
+
 /// Eine vollständige Eingabe nach dem Protokoll: Biegung wird bemessen, der Rest gemeldet.
 #[test]
 fn vollstaendiges_protokoll_mit_querkraft_und_torsion() {
@@ -163,6 +224,7 @@ fn vollstaendiges_protokoll_mit_querkraft_und_torsion() {
             out_governing: Some(&mut governing),
             out_capacity: Some(&mut capacity),
             out_unverified: Some(&mut unverified),
+            ..Output::default()
         },
     )
     .unwrap();

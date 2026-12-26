@@ -3,21 +3,33 @@
 use crate::core::fiber::{Plane, Vec3};
 use crate::input::{Input, Prepared};
 use crate::search::{BALANCE_TOL, Boundary, Found, Search, areas};
-use crate::section::NoPlane;
+use crate::section::{Couple, NoPlane};
+use crate::shear::{Shear, ShearCase};
 
-/// Statuscodes des Protokolls. 2 (Druckstrebe) kommt erst mit der Querkraft. 3
-/// (Dehnungsgrenze) entsteht hier nicht: Zustände jenseits der Grenzdehnungen gehören
-/// nicht zum Suchbereich, das Ergebnis ist dann `NoEquilibrium`.
+/// Statuscodes des Protokolls. 3 (Dehnungsgrenze) entsteht hier nicht: Zustände jenseits
+/// der Grenzdehnungen gehören nicht zum Suchbereich, das Ergebnis ist dann
+/// `NoEquilibrium`. Bei `Strut` und `Stirrups` gelten die Biegewerte trotzdem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
     Ok = 0,
     /// Kein Gleichgewicht im zulässigen Bereich, im Nachweis η < 1.
     NoEquilibrium = 1,
+    /// Die Druckstrebe versagt.
+    Strut = 2,
     /// Mit größerem `as_max` gäbe es eine Lösung.
     MaxArea = 4,
     /// Verfahren nicht konvergiert, keine Aussage über die Tragfähigkeit.
     NotConverged = 5,
+    /// Die vorhandene Querkraftbewehrung reicht nicht.
+    Stirrups = 6,
+}
+
+impl Status {
+    /// Hat die Biegung eine Lösung?
+    pub fn bending_solved(self) -> bool {
+        matches!(self, Self::Ok | Self::Strut | Self::Stirrups)
+    }
 }
 
 /// Was das Ergebnis bestimmt.
@@ -71,6 +83,10 @@ pub struct Station {
     /// Druckzonenhöhe und Nutzhöhe bis zur Resultierenden der Zugkräfte im Stahl.
     pub x: f64,
     pub d: f64,
+    pub shear: Shear,
+    /// Kräftepaar der Biegung. Fehlt, wenn die Dehnungsebene zu einer hochgerechneten
+    /// Last gehört.
+    pub(crate) couple: Option<Couple>,
 }
 
 /// Ein geprüfter Querschnitt, bereit für beliebig viele Lasten.
@@ -100,15 +116,27 @@ impl<'a> Beam<'a> {
     pub fn stations(&self) -> impl Iterator<Item = Station> + '_ {
         let data = &self.data;
         let mut search = Search::new(&data.section, &data.groups, &data.base);
-        (0..self.input.count).map(move |i| self.station(&mut search, i))
+        (0..self.input.count).map(move |i| {
+            let mut station = self.station(&mut search, i);
+            self.add_shear(i, &mut station);
+            station
+        })
     }
 
     /// Schnittgrößen, bezogen auf den Ursprung des Querschnitts.
-    fn load(&self, i: usize) -> Vec3 {
+    pub(crate) fn load(&self, i: usize) -> Vec3 {
         let Input { forces_ned, forces_med_y, forces_med_z, ref_point_y, ref_point_z, .. } = self.input;
         let (y0, z0) = self.data.origin;
         let n = forces_ned[i];
         [n, forces_med_y[i] - n * (z0 - ref_point_z), forces_med_z[i] + n * (y0 - ref_point_y)]
+    }
+
+    /// Faktor, der die Last mindestens auf die Kraft einer Betonfaser hebt. Weniger löst das
+    /// Netz nicht sicher auf.
+    pub(crate) fn raise(&self, load: &Vec3) -> f64 {
+        let section = &self.data.section;
+        let finest = section.crushing_force() / section.fibers.area.len() as f64;
+        (finest / section.load_scale(load)).max(1.0)
     }
 
     fn station(&self, search: &mut Search, i: usize) -> Station {
@@ -134,11 +162,9 @@ impl<'a> Beam<'a> {
             return self.solved(&load, &none, &plane, Governing::Sufficient);
         }
 
-        // Weniger als die Kraft einer Betonfaser löst das Netz nicht sicher auf. Kleinere
-        // Lasten werden darauf angehoben, das liegt auf der sicheren Seite. Beim Lastfaktor
-        // hebt es sich heraus.
-        let finest = section.crushing_force() / section.fibers.area.len() as f64;
-        let raise = (finest / section.load_scale(&load)).max(1.0);
+        // Kleinere Lasten anzuheben liegt auf der sicheren Seite. Beim Lastfaktor hebt es
+        // sich heraus.
+        let raise = self.raise(&load);
         let raised = load.map(|v| v * raise);
 
         if self.is_check() || sufficient || plane == Err(NoPlane::Stalled) {
@@ -154,8 +180,7 @@ impl<'a> Beam<'a> {
                     None => xi_lim.is_finite() && found.plane.eps0 < 0.0, // gleichmäßig gedrückt
                 };
                 let governing = if exceeded { Governing::DepthLimit } else { Governing::Sufficient };
-                let (plane, load) = state(plane, load, found.plane, eta);
-                let mut station = self.solved(&load, &none, &plane, governing);
+                let mut station = self.state(plane, &load, &none, &found.plane, eta, governing);
                 if self.is_check() {
                     station.capacity = eta;
                 }
@@ -190,8 +215,8 @@ impl<'a> Beam<'a> {
         }
         // Mit Reserve ist der Grenzzustand nicht erreicht: Ebene unter der wirklichen Last.
         let plane = section.equilibrium(&areas(base, groups, &found.factors), &load, search.axis_view(&load));
-        let (plane, load) = state(plane, load, found.plane, found.load_factor);
-        let mut station = self.solved(&load, &found.factors, &plane, governing(&found));
+        let factor = found.load_factor;
+        let mut station = self.state(plane, &load, &found.factors, &found.plane, factor, governing(&found));
         station.capacity = found.load_factor;
         station
     }
@@ -206,6 +231,26 @@ impl<'a> Beam<'a> {
             return self.failed(Status::NoEquilibrium, Governing::DepthLimit);
         }
         self.failed(Status::NoEquilibrium, Governing::NoEquilibrium)
+    }
+
+    /// Zustand unter der wirklichen Last. Ohne eigene Ebene gilt die des Grenzzustands bei
+    /// `factor`·Last. Ihre Kräfte passen nicht zur Querkraft, deshalb fehlt dann `couple`.
+    pub(crate) fn state(
+        &self,
+        plane: Result<Plane, NoPlane>,
+        load: &Vec3,
+        factors: &[f64],
+        limit: &Plane,
+        factor: f64,
+        governing: Governing,
+    ) -> Station {
+        match plane {
+            Ok(plane) => self.solved(load, factors, &plane, governing),
+            Err(_) => {
+                let station = self.solved(&load.map(|v| v * factor), factors, limit, governing);
+                Station { couple: None, ..station }
+            }
+        }
     }
 
     fn solved(&self, load: &Vec3, factors: &[f64], plane: &Plane, governing: Governing) -> Station {
@@ -246,6 +291,8 @@ impl<'a> Beam<'a> {
             z_arm,
             x,
             d,
+            shear: self.open(ShearCase::NoBending, f64::NAN),
+            couple: Some(section.couple(plane, &areas, load)),
         }
     }
 
@@ -263,13 +310,10 @@ impl<'a> Beam<'a> {
             z_arm: NAN,
             x: NAN,
             d: NAN,
+            shear: self.open(ShearCase::NoBending, NAN),
+            couple: None,
         }
     }
-}
-
-/// Ebene und zugehörige Last. Ohne eigene Ebene gilt die des Grenzzustands bei `factor`·Last.
-fn state(plane: Result<Plane, NoPlane>, load: Vec3, limit: Plane, factor: f64) -> (Plane, Vec3) {
-    plane.map_or((limit, load.map(|v| v * factor)), |plane| (plane, load))
 }
 
 fn governing(found: &Found) -> Governing {

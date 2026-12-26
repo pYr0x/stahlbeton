@@ -34,6 +34,32 @@ pub struct Case {
     pub forces: [Vec<f64>; 6],
     pub halves_t_unit: Vec<f64>,
     pub halves_coeff_b: Vec<f64>,
+    pub shear: ShearInput,
+}
+
+/// Beiwerte, Stege und Angaben je Station für die Querkraft.
+#[derive(Debug, Clone, Default)]
+pub struct ShearInput {
+    /// fck, fcd, fywd, ac, nu1, alpha_cw.
+    pub material: [f64; 6],
+    /// Höchstwert, a, b und c der Formel für cot θ.
+    pub cot: [f64; 4],
+    /// crd_c und k1.
+    pub resistance: [f64; 2],
+    pub vmin_coeff: [f64; 2],
+    pub vmin_d: [f64; 2],
+    /// z_max_ratio und z_offset.
+    pub lever: [f64; 2],
+    pub rho_w_min: [f64; 2],
+    pub axis: Vec<u8>,
+    pub bw: Vec<f64>,
+    pub bw_tension: Vec<f64>,
+    pub cover: Vec<f64>,
+    pub alpha: Option<Vec<f64>>,
+    pub lay: Option<Vec<u8>>,
+    pub asw: Option<Vec<f64>>,
+    pub asl: Option<Vec<f64>>,
+    pub cot_fixed: Option<Vec<f64>>,
 }
 
 impl Case {
@@ -120,6 +146,85 @@ impl Case {
         case
     }
 
+    /// Beton aus Rechtecken (y und z der Mitte, Breite, Höhe) statt aus der Datei, die
+    /// Arbeitslinien bleiben. `hull` ist die konvexe Hülle.
+    pub fn concrete(mut self, parts: &[[f64; 4]], hull: &[[f64; 2]]) -> Self {
+        const STEP: f64 = 10.0;
+        self.fibers = Default::default();
+        for &[y, z, b, h] in parts {
+            let (ny, nz) = ((b / STEP).ceil(), (h / STEP).ceil());
+            for i in 0..nz as usize {
+                for j in 0..ny as usize {
+                    self.fibers[0].push(y + ((j as f64 + 0.5) / ny - 0.5) * b);
+                    self.fibers[1].push(z + ((i as f64 + 0.5) / nz - 0.5) * h);
+                    self.fibers[2].push(b * h / (ny * nz));
+                }
+            }
+        }
+        self.outline = hull.concat();
+        let area: f64 = parts.iter().map(|[_, _, b, h]| b * h).sum();
+        self.ref_point = [0, 1].map(|k| parts.iter().map(|p| p[k] * p[2] * p[3]).sum::<f64>() / area);
+        self
+    }
+
+    /// Beiwerte mit deutschem Nationalen Anhang, B500 und γc = 1,5, bis C50/60.
+    pub fn german(mut self, fck: f64, fctm: f64) -> Self {
+        self.shear.material = [fck, 0.85 * fck / 1.5, 500.0 / 1.15, self.area(), 0.75, 1.0];
+        self.shear.cot = [3.0, 1.2, 1.4, 0.24];
+        self.shear.resistance = [0.15 / 1.5, 0.12];
+        self.shear.vmin_coeff = [0.0525 / 1.5, 0.0375 / 1.5];
+        self.shear.vmin_d = [600.0, 800.0];
+        self.shear.lever = [1.0, 30.0];
+        self.shear.rho_w_min = [0.16 * fctm / 500.0; 2];
+        self
+    }
+
+    /// Empfohlene Werte der EN ohne Nationalen Anhang, B500 und γc = 1,5.
+    pub fn recommended(mut self, fck: f64) -> Self {
+        self.shear.material = [fck, fck / 1.5, 500.0 / 1.15, self.area(), 0.6 * (1.0 - fck / 250.0), 1.0];
+        self.shear.cot = [2.5, 2.5, 0.0, 0.0];
+        self.shear.resistance = [0.18 / 1.5, 0.15];
+        self.shear.vmin_coeff = [0.035; 2];
+        self.shear.vmin_d = [600.0, 800.0];
+        self.shear.lever = [0.9, 0.0];
+        self.shear.rho_w_min = [0.08 * fck.sqrt() / 500.0; 2];
+        self
+    }
+
+    /// Steg für V_y (1) oder V_z (2) mit gleichem Verlegemaß auf beiden Seiten.
+    pub fn web(mut self, axis: u8, bw: f64, cover: f64) -> Self {
+        self.shear.axis.push(axis);
+        self.shear.bw.push(bw);
+        self.shear.bw_tension.push(bw);
+        self.shear.cover.extend([cover; 2]);
+        self
+    }
+
+    /// Bügel unter `alpha` Grad mit der Verlegerichtung vorhandener Bügel.
+    pub fn inclined(mut self, alpha: f64, lay: u8) -> Self {
+        let webs = self.shear.axis.len();
+        (self.shear.alpha, self.shear.lay) = (Some(vec![alpha; webs]), Some(vec![lay; webs]));
+        self
+    }
+
+    /// Station mit N, Vz in kN und My in kNm.
+    pub fn shear(self, n: f64, my: f64, vz: f64) -> Self {
+        self.actions([n, my, 0.0, 0.0, vz, 0.0])
+    }
+
+    /// Station mit N, My, Mz, Vy, Vz, Mt in kN und kNm.
+    pub fn actions(mut self, values: [f64; 6]) -> Self {
+        let units = [KN, KNM, KNM, KN, KN, KNM];
+        for ((buffer, value), unit) in self.forces.iter_mut().zip(values).zip(units) {
+            buffer.push(value * unit);
+        }
+        self
+    }
+
+    pub fn area(&self) -> f64 {
+        self.fibers[2].iter().sum()
+    }
+
     /// Station mit N in kN, My und Mz in kNm.
     pub fn load(mut self, n: f64, my: f64, mz: f64) -> Self {
         for (buffer, value) in self.forces.iter_mut().zip([n * KN, my * KNM, mz * KNM, 0.0, 0.0, 0.0]) {
@@ -135,6 +240,7 @@ impl Case {
 
     pub fn input(&self) -> Input<'_> {
         let [ned, med_y, med_z, ved_y, ved_z, mt_ed] = &self.forces;
+        let s = &self.shear;
         Input {
             count: ned.len(),
             xi_lim: self.xi_lim,
@@ -170,6 +276,32 @@ impl Case {
             forces_mt_ed: mt_ed,
             halves_t_unit: &self.halves_t_unit,
             halves_coeff_b: &self.halves_coeff_b,
+            fck: s.material[0],
+            fcd: s.material[1],
+            fywd: s.material[2],
+            ac: s.material[3],
+            nu1: s.material[4],
+            alpha_cw: s.material[5],
+            cot_theta_max: s.cot[0],
+            cot_theta_a: s.cot[1],
+            cot_theta_b: s.cot[2],
+            cot_theta_c: s.cot[3],
+            crd_c: s.resistance[0],
+            k1: s.resistance[1],
+            vmin_coeff: s.vmin_coeff,
+            vmin_d: s.vmin_d,
+            z_max_ratio: s.lever[0],
+            z_offset: s.lever[1],
+            rho_w_min: s.rho_w_min,
+            webs_axis: &s.axis,
+            webs_bw: &s.bw,
+            webs_bw_tension: &s.bw_tension,
+            webs_cover: &s.cover,
+            webs_alpha: s.alpha.as_deref(),
+            webs_lay: s.lay.as_deref(),
+            webs_asw: s.asw.as_deref(),
+            station_asl: s.asl.as_deref(),
+            station_cot_fixed: s.cot_fixed.as_deref(),
         }
     }
 

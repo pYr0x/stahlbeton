@@ -3,7 +3,7 @@ name = "stahlbeton"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Bemessung beliebiger Stahlbetonquerschnitte, Stufe 1: Biegung mit Normalkraft"
+description = "Bemessung beliebiger Stahlbetonquerschnitte für Biegung mit Normalkraft, dazu Querkraft an einem Steg"
 publish = false
 
 # Der Kern selbst hat keine Abhängigkeiten; serde_json liest nur die Testeingaben.

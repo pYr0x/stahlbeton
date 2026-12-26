@@ -231,6 +231,24 @@ impl Section {
         let d = if force > 0.0 { moment / force } else { d_max };
         Some(Bending { cos, sin, edge, x, d, tension: force })
     }
+
+    /// Zieht vom Stahl die Zugkräfte ab; der Rest der Last ist Druck in Beton und Stahl.
+    pub(crate) fn couple(&self, plane: &Plane, areas: &[f64], load: &Vec3) -> Couple {
+        let (mut tension, mut at) = (0.0, [0.0; 2]);
+        for (bar, &area) in self.bars.iter().zip(areas) {
+            let force = area * self.bar_stress(bar, plane.strain(bar.y, bar.z)).steel.max(0.0);
+            tension += force;
+            at[0] += force * bar.y;
+            at[1] += force * bar.z;
+        }
+        let compression = tension - load[0];
+        Couple {
+            tension,
+            compression,
+            tension_at: at.map(|moment| moment / tension),
+            compression_at: [(at[0] + load[2]) / compression, (at[1] - load[1]) / compression],
+        }
+    }
 }
 
 /// Druckzone und Nutzhöhe. `d` reicht bis zur Resultierenden der Zugkräfte in der
@@ -244,6 +262,22 @@ pub(crate) struct Bending {
     pub(crate) x: f64,
     pub(crate) d: f64,
     pub(crate) tension: f64,
+}
+
+/// Zug- und Druckresultierende, Lage `[y, z]` vom Ursprung aus. Ohne Kraft ist sie `NaN`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Couple {
+    pub(crate) tension: f64,
+    pub(crate) compression: f64,
+    pub(crate) tension_at: [f64; 2],
+    pub(crate) compression_at: [f64; 2],
+}
+
+impl Couple {
+    /// Ohne Druckzone bleibt nur Rundung übrig, dann gibt es keinen Hebelarm.
+    pub(crate) fn has_compression(&self) -> bool {
+        self.compression > 1e-4 * self.tension
+    }
 }
 
 /// Löst K·x = g für positiv semidefinites K; eine kleine Dämpfung hält es regulär.
@@ -459,7 +493,7 @@ pub(crate) mod tests {
     }
 
     /// Rechteck 300/500 mit Stäben in den Ecken, 50 mm vom Rand.
-    fn rectangle() -> Section {
+    pub(crate) fn rectangle() -> Section {
         let bar = |y, z| Bar { y, z, law: 0 };
         Section {
             fibers: grid(300.0, 500.0, 30, 100),

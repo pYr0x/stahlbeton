@@ -3,16 +3,18 @@
 //! Der Kern prüft alles, bevor er rechnet. Eine falsche Eingabe beendet den ganzen
 //! Lauf mit einer Meldung, statt eine falsche Bewehrung zu liefern.
 
+use crate::code::ec2::{Inclination, ShearCode};
 use crate::core::fiber::Fibers;
 use crate::core::law::{Law, MAX_SEGMENTS, Segment};
 use crate::search::Group;
 use crate::section::{Bar, Section};
+use crate::shear::Web;
 
 /// Dehnung, die für „unbegrenzt“ angesetzt wird.
 const UNLIMITED_STRAIN: f64 = 0.1;
 
 /// Eingabe eines Laufs. Die Feldnamen sind die Puffernamen des Protokolls. Es fehlen
-/// nur die Werte, die erst Querkraft und Torsion brauchen.
+/// nur die Werte, die erst Torsion, Gurtanschluss und Fuge brauchen.
 ///
 /// Koordinaten stehen im Netzursprung mit z nach unten. Druck ist negativ. Die
 /// Schnittgrößen wirken im Bezugspunkt: My = Σσ·A·(z − z_ref), Mz = −Σσ·A·(y − y_ref).
@@ -70,9 +72,58 @@ pub struct Input<'a> {
     pub forces_ved_z: &'a [f64],
     pub forces_mt_ed: &'a [f64],
 
-    /// Nur ihre Anzahl und ob eine Fuge belegt ist, zählt in dieser Stufe.
+    /// Alter Schubblock: Nur ihre Anzahl und ob eine Fuge belegt ist, zählt noch.
     pub halves_t_unit: &'a [f64],
     pub halves_coeff_b: &'a [f64],
+
+    // Querkraft. Alles Folgende wird nur gelesen, wenn `webs_axis` Stege nennt.
+    /// Festigkeiten in MPa. `fcd` gilt nur für die Querkraft.
+    pub fck: f64,
+    pub fcd: f64,
+    pub fywd: f64,
+    /// Betonfläche für σcp = N/Ac.
+    pub ac: f64,
+    /// Beiwerte der Druckstrebe, Gl. (6.9) und (6.14).
+    pub nu1: f64,
+    pub alpha_cw: f64,
+    /// cot θ ≤ min(max; (a + b·σcp/fcd)/(1 − V_Rd,cc/V)) mit
+    /// V_Rd,cc = c·fck^(1/3)·(1 − 1,2·σcp/fcd)·b_w·z.
+    pub cot_theta_max: f64,
+    pub cot_theta_a: f64,
+    pub cot_theta_b: f64,
+    pub cot_theta_c: f64,
+    /// Beiwerte von V_Rd,c, Gl. (6.2).
+    pub crd_c: f64,
+    pub k1: f64,
+    /// Beiwert von v_min bis `vmin_d[0]` und ab `vmin_d[1]`, dazwischen linear.
+    pub vmin_coeff: [f64; 2],
+    pub vmin_d: [f64; 2],
+    /// z ≤ min(`z_max_ratio`·d; max(d − 2·c_v,l; d − c_v,l − `z_offset`)).
+    pub z_max_ratio: f64,
+    pub z_offset: f64,
+    /// Mindestbewehrungsgrad ρ_w für V ≤ V_Rd,c und für V > V_Rd,c.
+    pub rho_w_min: [f64; 2],
+
+    /// Richtung der Querkraft, die der Steg trägt: 1 = V_y, 2 = V_z.
+    pub webs_axis: &'a [u8],
+    /// Kleinste Breite zwischen Zuggurt und Druckresultierender.
+    pub webs_bw: &'a [f64],
+    /// Kleinste Breite in der Zugzone, für V_Rd,c.
+    pub webs_bw_tension: &'a [f64],
+    /// Verlegemaß c_v,l je Steg, erst an der Seite mit kleiner, dann mit großer Koordinate.
+    pub webs_cover: &'a [f64],
+    /// Bügelneigung in Grad, 45 bis 90. Fehlt sie, gilt 90.
+    pub webs_alpha: Option<&'a [f64]>,
+    /// Verlegerichtung vorhandener Bügel: 0 = unbekannt, 1 = richtig für V > 0 (oberes
+    /// Ende näher am Stabanfang), 2 = richtig für V < 0.
+    pub webs_lay: Option<&'a [u8]>,
+    /// Vorhandene Bügel je Station und Steg in mm²/mm. Fehlt der Puffer, wird bemessen.
+    pub webs_asw: Option<&'a [f64]>,
+    /// Verankerte Zugbewehrung je Station, falls die Seite mit kleiner oder großer
+    /// Koordinate gezogen ist. Fehlt sie, gilt der Mindestwert von V_Rd,c.
+    pub station_asl: Option<&'a [f64]>,
+    /// Vorgabe für cot θ je Station, `NaN` = Kern bestimmt.
+    pub station_cot_fixed: Option<&'a [f64]>,
 }
 
 /// Geprüfte Eingabe in der Form, mit der gerechnet wird.
@@ -87,6 +138,8 @@ pub(crate) struct Prepared {
     pub(crate) group_of: Vec<Option<usize>>,
     /// Ursprung des Querschnitts im Netz: Schwerpunkt der Fasern.
     pub(crate) origin: (f64, f64),
+    pub(crate) webs: Vec<Web>,
+    pub(crate) shear_code: ShearCode,
 }
 
 macro_rules! ensure {
@@ -142,6 +195,7 @@ impl Input<'_> {
         }
         let layers = self.layer_count();
         let (base, groups, group_of) = self.layers(layers)?;
+        let (webs, shear_code) = self.webs()?;
 
         let mut laws = laws.into_iter();
         let concrete = laws.next().expect("geprüft: mindestens das Betongesetz");
@@ -156,7 +210,7 @@ impl Input<'_> {
             displaced: self.displaced_concrete.unwrap_or(1.0),
             size,
         };
-        Ok(Prepared { section, groups, base, layers, group_of, origin })
+        Ok(Prepared { section, groups, base, layers, group_of, origin, webs, shear_code })
     }
 
     fn check_scalars(&self) -> Result<(), String> {
@@ -281,6 +335,104 @@ impl Input<'_> {
         let (left, right) = ((0..n).any(|i| turn(i) > 0.0), (0..n).any(|i| turn(i) < 0.0));
         ensure!(left != right, "outline_pts ist keine konvexe Hülle");
         Ok(hull)
+    }
+
+    /// Stege und Beiwerte der Querkraft. Ohne Stege ist nichts davon nötig.
+    fn webs(&self) -> Result<(Vec<Web>, ShearCode), String> {
+        let count = self.webs_axis.len();
+        for (name, values, width) in [
+            ("webs_bw", self.webs_bw, 1),
+            ("webs_bw_tension", self.webs_bw_tension, 1),
+            ("webs_cover", self.webs_cover, 2),
+        ] {
+            length(name, values.len(), width * count)?;
+        }
+        if count == 0 {
+            return Ok((Vec::new(), ShearCode::default()));
+        }
+        for (name, value) in [
+            ("fck", self.fck),
+            ("fcd", self.fcd),
+            ("fywd", self.fywd),
+            ("ac", self.ac),
+            ("nu1", self.nu1),
+            ("alpha_cw", self.alpha_cw),
+            ("cot_theta_a", self.cot_theta_a),
+            ("z_max_ratio", self.z_max_ratio),
+        ] {
+            ensure!(value > 0.0 && value.is_finite(), "{name} = {value} ist nicht positiv und endlich");
+        }
+        for (name, value) in [
+            ("cot_theta_b", self.cot_theta_b),
+            ("cot_theta_c", self.cot_theta_c),
+            ("crd_c", self.crd_c),
+            ("k1", self.k1),
+            ("z_offset", self.z_offset),
+        ] {
+            ensure!(value >= 0.0 && value.is_finite(), "{name} = {value} ist nicht endlich und ≥ 0");
+        }
+        let max = self.cot_theta_max;
+        ensure!(max >= 1.0 && max.is_finite(), "cot_theta_max = {max} ist nicht endlich und ≥ 1");
+        ensure!(self.z_max_ratio <= 1.0, "z_max_ratio = {} ist größer als 1", self.z_max_ratio);
+        let not_negative = |v: f64| v >= 0.0 && v.is_finite();
+        each("vmin_coeff", &self.vmin_coeff, "endlich und ≥ 0", not_negative)?;
+        each("rho_w_min", &self.rho_w_min, "endlich und ≥ 0", not_negative)?;
+        let [from, to] = self.vmin_d;
+        ensure!(0.0 < from && from < to && to.is_finite(), "vmin_d = [{from}, {to}] steigt nicht auf");
+
+        let positive = |v: f64| v > 0.0 && v.is_finite();
+        each("webs_bw", self.webs_bw, "positiv und endlich", positive)?;
+        each("webs_bw_tension", self.webs_bw_tension, "positiv und endlich", positive)?;
+        each("webs_cover", self.webs_cover, "endlich und ≥ 0", not_negative)?;
+        if let Some(asw) = self.webs_asw {
+            length("webs_asw", asw.len(), self.count * count)?;
+            each("webs_asw", asw, "endlich und ≥ 0", not_negative)?;
+        }
+        if let Some(asl) = self.station_asl {
+            length("station_asl", asl.len(), 2 * self.count)?;
+            each("station_asl", asl, "endlich und ≥ 0", not_negative)?;
+        }
+        if let Some(cot) = self.station_cot_fixed {
+            length("station_cot_fixed", cot.len(), self.count)?;
+            each("station_cot_fixed", cot, "endlich oder NaN", |v| !v.is_infinite())?;
+        }
+        length("webs_alpha", self.webs_alpha.map_or(count, <[f64]>::len), count)?;
+        length("webs_lay", self.webs_lay.map_or(count, <[u8]>::len), count)?;
+        let webs = (0..count).map(|w| {
+            let axis = self.webs_axis[w];
+            ensure!(matches!(axis, 1 | 2), "webs_axis[{w}] = {axis}, erlaubt sind 1 (V_y) und 2 (V_z)");
+            let alpha = self.webs_alpha.map_or(90.0, |alpha| alpha[w]);
+            ensure!((45.0..=90.0).contains(&alpha), "webs_alpha[{w}] = {alpha} liegt nicht zwischen 45° und 90°");
+            let lay = self.webs_lay.map_or(0, |lay| lay[w]);
+            ensure!(lay <= 2, "webs_lay[{w}] = {lay}, erlaubt sind 0, 1 und 2");
+            Ok(Web {
+                axis: usize::from(axis) - 1,
+                bw: self.webs_bw[w],
+                bw_tension: self.webs_bw_tension[w],
+                cover: [self.webs_cover[2 * w], self.webs_cover[2 * w + 1]],
+                alpha: Inclination::from_degrees(alpha),
+                lay,
+            })
+        });
+        let code = ShearCode {
+            fck: self.fck,
+            fcd: self.fcd,
+            fywd: self.fywd,
+            nu1: self.nu1,
+            alpha_cw: self.alpha_cw,
+            cot_max: self.cot_theta_max,
+            cot_a: self.cot_theta_a,
+            cot_b: self.cot_theta_b,
+            cot_c: self.cot_theta_c,
+            crd_c: self.crd_c,
+            k1: self.k1,
+            vmin_coeff: self.vmin_coeff,
+            vmin_d: self.vmin_d,
+            z_max_ratio: self.z_max_ratio,
+            z_offset: self.z_offset,
+            rho_min: self.rho_w_min,
+        };
+        Ok((webs.collect::<Result<_, String>>()?, code))
     }
 
     fn layer_count(&self) -> usize {
